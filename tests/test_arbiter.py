@@ -532,6 +532,49 @@ class TestWorkerLifecycle:
         mock_create_sockets.assert_called_once_with(arbiter.cfg, arbiter.log)
         assert arbiter.worker_class.call_args.args[2] is listeners
 
+    @mock.patch("gunicorn.arbiter.sock.create_sockets")
+    def test_prepare_bind_per_worker_listeners(self, mock_create_sockets):
+        arbiter = gunicorn.arbiter.Arbiter(DummyApplication())
+        arbiter.cfg.set("bind_per_worker", True)
+        arbiter.cfg.set("workers", 2)
+        arbiter.cfg.set("bind", ["127.0.0.1:8001", "127.0.0.1:8002"])
+        first_listener = mock.Mock()
+        second_listener = mock.Mock()
+        mock_create_sockets.side_effect = [
+            [first_listener],
+            [second_listener],
+        ]
+
+        arbiter._prepare_reuse_port_listeners(2)
+
+        assert mock_create_sockets.call_args_list == [
+            mock.call(
+                arbiter.cfg, arbiter.log,
+                addresses=[("127.0.0.1", 8001)],
+            ),
+            mock.call(
+                arbiter.cfg, arbiter.log,
+                addresses=[("127.0.0.1", 8002)],
+            ),
+        ]
+        assert arbiter._get_reuse_port_listener_set() == [first_listener]
+        assert arbiter._get_reuse_port_listener_set() == [second_listener]
+
+    def test_bind_per_worker_requires_one_address_per_worker(self):
+        arbiter = gunicorn.arbiter.Arbiter(DummyApplication())
+        arbiter.cfg.set("bind_per_worker", True)
+        arbiter.cfg.set("bind", ["127.0.0.1:8001"])
+
+        with pytest.raises(RuntimeError, match="one bind address per worker"):
+            arbiter._prepare_reuse_port_listeners(2)
+
+    def test_bind_per_worker_does_not_share_ports_with_extra_worker(self):
+        arbiter = gunicorn.arbiter.Arbiter(DummyApplication())
+        arbiter.cfg.set("bind_per_worker", True)
+
+        with pytest.raises(RuntimeError, match="no unassigned bind address"):
+            arbiter._get_reuse_port_listener_set()
+
     @pytest.mark.skipif(
         not hasattr(socket, "SO_REUSEPORT"),
         reason="SO_REUSEPORT is not available",

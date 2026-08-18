@@ -239,6 +239,10 @@ class Config:
         return self.settings['reuse_port'].get()
 
     @property
+    def bind_per_worker(self):
+        return self.settings['bind_per_worker'].get()
+
+    @property
     def paste_global_conf(self):
         raw_global_conf = self.settings['raw_paste_global_conf'].get()
         if raw_global_conf is None:
@@ -657,6 +661,29 @@ class Bind(Setting):
         If the ``PORT`` environment variable is defined, the default
         is ``['0.0.0.0:$PORT']``. If it is not defined, the default
         is ``['127.0.0.1:8000']``.
+        """
+
+
+class BindPerWorker(Setting):
+    name = "bind_per_worker"
+    section = "Server Socket"
+    cli = ["--bind-per-worker"]
+    validator = validate_bool
+    action = "store_true"
+    default = False
+
+    desc = """\
+        Assign each configured bind address to a single worker instead of
+        sharing every listening socket between all workers.
+
+        The number of ``bind`` addresses must equal the number of workers.
+        This is useful when an upstream proxy such as nginx should address
+        each worker independently. For example::
+
+            $ gunicorn --workers 2 --bind-per-worker \\
+                -b 127.0.0.1:8001 -b 127.0.0.1:8002 test:app
+
+        This setting cannot be combined with ``reuse_port``.
         """
 
 

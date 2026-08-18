@@ -1744,6 +1744,24 @@ If the ``PORT`` environment variable is defined, the default
 is ``['0.0.0.0:$PORT']``. If it is not defined, the default
 is ``['127.0.0.1:8000']``.
 
+### `bind_per_worker`
+
+**Command line:** `--bind-per-worker`
+
+**Default:** `False`
+
+Assign each configured bind address to a single worker instead of
+sharing every listening socket between all workers.
+
+The number of ``bind`` addresses must equal the number of workers.
+This is useful when an upstream proxy such as nginx should address
+each worker independently. For example::
+
+    $ gunicorn --workers 2 --bind-per-worker \
+        -b 127.0.0.1:8001 -b 127.0.0.1:8002 test:app
+
+This setting cannot be combined with ``reuse_port``.
+
 ### `backlog`
 
 **Command line:** `--backlog INT`

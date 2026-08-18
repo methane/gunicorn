@@ -162,7 +162,7 @@ def _sock_type(addr):
     return sock_type
 
 
-def create_sockets(conf, log, fds=None):
+def create_sockets(conf, log, fds=None, addresses=None):
     """
     Create a new socket for the configured addresses or file descriptors.
 
@@ -173,7 +173,7 @@ def create_sockets(conf, log, fds=None):
     listeners = []
 
     # get it only once
-    addr = conf.address
+    addr = conf.address if addresses is None else addresses
     fdaddr = [bind for bind in addr if isinstance(bind, int)]
     if fds:
         fdaddr += list(fds)
