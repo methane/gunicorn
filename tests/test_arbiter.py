@@ -4,6 +4,7 @@
 
 import os
 import signal
+import socket
 from unittest import mock
 
 import pytest
@@ -507,6 +508,78 @@ class TestWorkerLifecycle:
         assert pid == 12345
         assert 12345 in arbiter.WORKERS
         assert arbiter.WORKERS[12345].age == arbiter.worker_age
+
+    @pytest.mark.skipif(
+        not hasattr(socket, "SO_REUSEPORT"),
+        reason="SO_REUSEPORT is not available",
+    )
+    @mock.patch("gunicorn.arbiter.sock.create_sockets")
+    @mock.patch("os.fork", return_value=12345)
+    def test_spawn_worker_creates_reuse_port_listeners_in_arbiter(
+        self, mock_fork, mock_create_sockets
+    ):
+        arbiter = gunicorn.arbiter.Arbiter(DummyApplication())
+        arbiter.cfg.set("reuse_port", True)
+        arbiter.WORKERS = {}
+        arbiter.pid = os.getpid()
+        mock_worker = mock.Mock()
+        arbiter.worker_class = mock.Mock(return_value=mock_worker)
+        listeners = [mock.Mock()]
+        mock_create_sockets.return_value = listeners
+
+        arbiter.spawn_worker()
+
+        mock_create_sockets.assert_called_once_with(arbiter.cfg, arbiter.log)
+        assert arbiter.worker_class.call_args.args[2] is listeners
+
+    @pytest.mark.skipif(
+        not hasattr(socket, "SO_REUSEPORT"),
+        reason="SO_REUSEPORT is not available",
+    )
+    @mock.patch.object(gunicorn.arbiter.Arbiter, "manage_workers")
+    @mock.patch.object(gunicorn.arbiter.Arbiter, "spawn_worker")
+    def test_reload_reuses_reuse_port_listener_sets(
+        self, mock_spawn_worker, mock_manage_workers
+    ):
+        arbiter = gunicorn.arbiter.Arbiter(DummyApplication())
+        arbiter.cfg.set("reuse_port", True)
+        arbiter.cfg.set("workers", 2)
+        arbiter.WORKERS = {
+            101: mock.Mock(age=1, sockets=[mock.Mock()]),
+            102: mock.Mock(age=2, sockets=[mock.Mock()]),
+        }
+        arbiter.worker_age = 0
+        arbiter.pidfile = None
+        arbiter.app.reload = mock.Mock()
+        arbiter.setup = mock.Mock()
+
+        arbiter.reload()
+
+        assert mock_spawn_worker.call_args_list == [
+            mock.call(arbiter.WORKERS[101].sockets),
+            mock.call(arbiter.WORKERS[102].sockets),
+        ]
+
+    @pytest.mark.skipif(
+        not hasattr(socket, "SO_REUSEPORT"),
+        reason="SO_REUSEPORT is not available",
+    )
+    @mock.patch("gunicorn.sock.close_sockets")
+    @mock.patch("os.waitpid")
+    def test_reap_worker_closes_unassigned_reuse_port_listeners(
+        self, mock_waitpid, mock_close_sockets
+    ):
+        arbiter = gunicorn.arbiter.Arbiter(DummyApplication())
+        arbiter.cfg.set("reuse_port", True)
+        listeners = [mock.Mock()]
+        arbiter._track_reuse_port_listener_set(listeners)
+        worker = mock.Mock(sockets=listeners)
+        arbiter.WORKERS = {42: worker}
+        mock_waitpid.side_effect = [(42, 0), (0, 0)]
+
+        arbiter.reap_workers()
+
+        mock_close_sockets.assert_called_once_with(listeners, unlink=False)
 
     def test_kill_worker_sends_signal(self):
         """Verify that kill_worker sends the specified signal."""

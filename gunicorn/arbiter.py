@@ -6,10 +6,10 @@ import os
 import queue
 import random
 import signal
+import socket
 import sys
 import time
 import traceback
-import socket
 
 from gunicorn.errors import HaltServer, AppImportError
 from gunicorn.pidfile import Pidfile
@@ -69,6 +69,14 @@ class Arbiter:
         self.master_pid = 0
         self.master_name = "Master"
 
+        # With SO_REUSEPORT, listeners are created and owned by the arbiter
+        # one worker set at a time.  Keeping the arbiter's references alive is
+        # important: a new worker can inherit the same listener set during a
+        # graceful reload, including connections already waiting in its
+        # accept queue.
+        self._reuse_port_listener_sets = {}
+        self._reuse_port_listener_pool = []
+
         # Dirty arbiter process
         self.dirty_arbiter_pid = 0
         self.dirty_arbiter = None
@@ -96,6 +104,117 @@ class Arbiter:
             "cwd": cwd,
             0: sys.executable
         }
+
+    def _using_reuse_port(self):
+        return self.cfg.reuse_port and hasattr(socket, "SO_REUSEPORT")
+
+    def _refresh_reuse_port_listeners(self):
+        """Expose arbiter-owned reuse-port listeners through LISTENERS."""
+        listeners = []
+        seen = set()
+        for listener_set in self._reuse_port_listener_sets.values():
+            for listener in listener_set:
+                identity = id(listener)
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                listeners.append(listener)
+        self.LISTENERS = listeners
+
+    def _track_reuse_port_listener_set(self, listeners):
+        self._reuse_port_listener_sets[id(listeners)] = listeners
+        self._refresh_reuse_port_listeners()
+        return listeners
+
+    def _create_reuse_port_listener_set(self):
+        listeners = sock.create_sockets(self.cfg, self.log)
+        return self._track_reuse_port_listener_set(listeners)
+
+    def _prepare_reuse_port_listeners(self, count, fds=None):
+        """Prepare listener sets in the arbiter before workers are forked."""
+        if fds is None:
+            listener_sets = [
+                self._create_reuse_port_listener_set()
+                for _ in range(count)
+            ]
+        else:
+            listeners = sock.create_sockets(self.cfg, self.log, fds)
+            addresses = [
+                address for address in self.cfg.address
+                if not isinstance(address, int)
+            ]
+            listeners_per_worker = len(addresses)
+
+            # Socket activation normally supplies one listener set.  A
+            # reexec of a reuse-port arbiter supplies one set per worker.
+            if not listeners_per_worker:
+                listener_sets = [listeners for _ in range(count)]
+            elif len(listeners) == listeners_per_worker:
+                listener_sets = [listeners for _ in range(count)]
+            elif len(listeners) % listeners_per_worker == 0:
+                listener_sets = [
+                    listeners[offset:offset + listeners_per_worker]
+                    for offset in range(
+                        0, len(listeners), listeners_per_worker
+                    )
+                ]
+            else:
+                raise RuntimeError(
+                    "Number of inherited listeners is not divisible by "
+                    "the number of configured addresses."
+                )
+
+            if len(listener_sets) > count:
+                for listeners in listener_sets[count:]:
+                    sock.close_sockets(listeners, unlink=False)
+                listener_sets = listener_sets[:count]
+
+            for listeners in listener_sets:
+                self._track_reuse_port_listener_set(listeners)
+
+        self._reuse_port_listener_pool.extend(listener_sets)
+        self._refresh_reuse_port_listeners()
+
+    def _get_reuse_port_listener_set(self):
+        if self._reuse_port_listener_pool:
+            return self._reuse_port_listener_pool.pop(0)
+        return self._create_reuse_port_listener_set()
+
+    def _listener_set_in_use(self, listeners):
+        return any(
+            getattr(worker, "sockets", None) is listeners
+            for worker in self.WORKERS.values()
+        )
+
+    def _close_reuse_port_listener_set(self, listeners):
+        key = id(listeners)
+        if key not in self._reuse_port_listener_sets:
+            return
+
+        sock.close_sockets(listeners, unlink=False)
+        self._reuse_port_listener_sets.pop(key, None)
+        self._reuse_port_listener_pool = [
+            listener_set
+            for listener_set in self._reuse_port_listener_pool
+            if listener_set is not listeners
+        ]
+        self._refresh_reuse_port_listeners()
+
+    def _close_all_reuse_port_listeners(self):
+        for listeners in list(self._reuse_port_listener_sets.values()):
+            sock.close_sockets(listeners, unlink=False)
+        self._reuse_port_listener_sets.clear()
+        self._reuse_port_listener_pool = []
+        self.LISTENERS = []
+
+    def _close_reuse_port_listener_set_if_unused(self, worker):
+        listeners = getattr(worker, "sockets", None)
+        if (
+            listeners is not None
+            and id(listeners) in self._reuse_port_listener_sets
+            and not self._listener_set_in_use(listeners)
+        ):
+            self._close_reuse_port_listener_set(listeners)
 
     def _get_num_workers(self):
         return self._num_workers
@@ -176,7 +295,9 @@ class Arbiter:
                 for fd in os.environ.pop('GUNICORN_FD').split(','):
                     fds.append(int(fd))
 
-            if not (self.cfg.reuse_port and hasattr(socket, 'SO_REUSEPORT')):
+            if self._using_reuse_port():
+                self._prepare_reuse_port_listeners(self.num_workers, fds)
+            else:
                 self.LISTENERS = sock.create_sockets(self.cfg, self.log, fds)
 
         listeners_str = ",".join([str(lnr) for lnr in self.LISTENERS])
@@ -424,7 +545,10 @@ class Arbiter:
             and not self.systemd
             and not self.cfg.reuse_port
         )
-        sock.close_sockets(self.LISTENERS, unlink)
+        if self._reuse_port_listener_sets:
+            self._close_all_reuse_port_listeners()
+        else:
+            sock.close_sockets(self.LISTENERS, unlink)
 
         self.LISTENERS = []
         sig = signal.SIGTERM
@@ -505,6 +629,13 @@ class Arbiter:
         self._stats['reloads'] += 1
 
         old_address = self.cfg.address
+        old_reuse_port = self._using_reuse_port()
+        old_listener_sets = []
+        if old_reuse_port:
+            old_workers = sorted(
+                self.WORKERS.values(), key=lambda worker: worker.age
+            )
+            old_listener_sets = [worker.sockets for worker in old_workers]
 
         # reset old environment
         for k in self.cfg.env:
@@ -522,19 +653,33 @@ class Arbiter:
         # reload conf
         self.app.reload()
         self.setup(self.app)
+        new_reuse_port = self._using_reuse_port()
 
         # reopen log files
         self.log.reopen_files()
 
-        # do we need to change listener ?
-        if old_address != self.cfg.address:
+        # do we need to change listeners?
+        listeners_changed = (
+            old_address != self.cfg.address
+            or old_reuse_port != new_reuse_port
+        )
+        if listeners_changed:
             # close all listeners
-            for lnr in self.LISTENERS:
-                lnr.close()
-            # init new listeners
-            self.LISTENERS = sock.create_sockets(self.cfg, self.log)
-            listeners_str = ",".join([str(lnr) for lnr in self.LISTENERS])
-            self.log.info("Listening at: %s", listeners_str)
+            if old_reuse_port:
+                self._close_all_reuse_port_listeners()
+            else:
+                for lnr in self.LISTENERS:
+                    lnr.close()
+                self.LISTENERS = []
+
+            # Init new shared listeners immediately.  Reuse-port listeners
+            # are created by spawn_worker() in the arbiter below.
+            if not new_reuse_port:
+                self.LISTENERS = sock.create_sockets(self.cfg, self.log)
+                listeners_str = ",".join(
+                    [str(lnr) for lnr in self.LISTENERS]
+                )
+                self.log.info("Listening at: %s", listeners_str)
 
         # do some actions on reload
         self.cfg.on_reload(self)
@@ -555,8 +700,18 @@ class Arbiter:
         last_worker_age = self.worker_age
 
         # spawn new workers
-        for _ in range(self.cfg.workers):
-            self.spawn_worker()
+        reuse_listener_sets = (
+            old_listener_sets
+            if old_reuse_port
+            and new_reuse_port
+            and old_address == self.cfg.address
+            else []
+        )
+        for index in range(self.cfg.workers):
+            if index < len(reuse_listener_sets):
+                self.spawn_worker(reuse_listener_sets[index])
+            else:
+                self.spawn_worker()
 
         # manage workers - this will kill old workers beyond num_workers
         self.manage_workers()
@@ -647,6 +802,7 @@ class Arbiter:
                     if not worker:
                         continue
                     worker.tmp.close()
+                    self._close_reuse_port_listener_set_if_unused(worker)
                     self.cfg.child_exit(self, worker)
         except OSError as e:
             if e.errno != errno.ECHILD:
@@ -684,9 +840,15 @@ class Arbiter:
                                       "value": backlog,
                                       "mtype": "histogram"})
 
-    def spawn_worker(self):
+    def spawn_worker(self, sockets=None):
         self.worker_age += 1
-        worker = self.worker_class(self.worker_age, self.pid, self.LISTENERS,
+        if sockets is None:
+            if self._using_reuse_port():
+                sockets = self._get_reuse_port_listener_set()
+            else:
+                sockets = self.LISTENERS
+
+        worker = self.worker_class(self.worker_age, self.pid, sockets,
                                    self.app, self.timeout / 2.0,
                                    self.cfg, self.log)
         self.cfg.pre_fork(self, worker)
@@ -695,6 +857,8 @@ class Arbiter:
         if pid != 0:
             worker.pid = pid
             self.WORKERS[pid] = worker
+            if self._using_reuse_port():
+                self._refresh_reuse_port_listeners()
             self._stats['workers_spawned'] += 1
             return pid
 
@@ -707,8 +871,6 @@ class Arbiter:
         try:
             util._setproctitle("worker [%s]" % self.proc_name)
             self.log.info("Booting worker with pid: %s", worker.pid)
-            if self.cfg.reuse_port:
-                worker.sockets = sock.create_sockets(self.cfg, self.log)
             self.cfg.post_fork(self, worker)
             worker.init_process()
             sys.exit(0)
@@ -774,6 +936,7 @@ class Arbiter:
                 try:
                     worker = self.WORKERS.pop(pid)
                     worker.tmp.close()
+                    self._close_reuse_port_listener_set_if_unused(worker)
                     self.cfg.worker_exit(self, worker)
                     return
                 except (KeyError, OSError):
