@@ -157,10 +157,10 @@ class Arbiter:
                 ]
             else:
                 listeners = sock.create_sockets(self.cfg, self.log, fds)
-                if len(listeners) != count:
+                if len(listeners) != len(addresses):
                     raise RuntimeError(
                         "bind_per_worker requires exactly one inherited "
-                        "listener per worker"
+                        "listener per bind address"
                     )
                 listener_sets = [
                     self._track_reuse_port_listener_set([listener])
@@ -476,6 +476,11 @@ class Arbiter:
         SIGTTIN handling.
         Increases the number of workers by one.
         """
+        if self.cfg.bind_per_worker:
+            self.log.warning(
+                "TTIN ignored: bind_per_worker uses a fixed worker count"
+            )
+            return
         self.num_workers += 1
         self.manage_workers()
 
@@ -484,6 +489,11 @@ class Arbiter:
         SIGTTOU handling.
         Decreases the number of workers by one.
         """
+        if self.cfg.bind_per_worker:
+            self.log.warning(
+                "TTOU ignored: bind_per_worker uses a fixed worker count"
+            )
+            return
         if self.num_workers <= 1:
             return
         self.num_workers -= 1

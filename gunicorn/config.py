@@ -684,6 +684,10 @@ class BindPerWorker(Setting):
                 -b 127.0.0.1:8001 -b 127.0.0.1:8002 test:app
 
         This setting cannot be combined with ``reuse_port``.
+
+        Because changing the worker count would leave an upstream address
+        without a worker or require an address that was not configured,
+        ``TTIN`` and ``TTOU`` are ignored with a warning in this mode.
         """
 
 

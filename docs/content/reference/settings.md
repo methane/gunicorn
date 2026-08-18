@@ -1762,6 +1762,10 @@ each worker independently. For example::
 
 This setting cannot be combined with ``reuse_port``.
 
+Because changing the worker count would leave an upstream address
+without a worker or require an address that was not configured,
+``TTIN`` and ``TTOU`` are ignored with a warning in this mode.
+
 ### `backlog`
 
 **Command line:** `--backlog INT`
