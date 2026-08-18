@@ -108,6 +108,9 @@ class Arbiter:
     def _using_reuse_port(self):
         return self.cfg.reuse_port and hasattr(socket, "SO_REUSEPORT")
 
+    def _using_worker_listeners(self):
+        return self.cfg.bind_per_worker or self._using_reuse_port()
+
     def _refresh_reuse_port_listeners(self):
         """Expose arbiter-owned reuse-port listeners through LISTENERS."""
         listeners = []
@@ -132,6 +135,40 @@ class Arbiter:
 
     def _prepare_reuse_port_listeners(self, count, fds=None):
         """Prepare listener sets in the arbiter before workers are forked."""
+        if self.cfg.bind_per_worker:
+            if self.cfg.reuse_port:
+                raise RuntimeError(
+                    "bind_per_worker cannot be combined with reuse_port"
+                )
+            addresses = self.cfg.address
+            if len(addresses) != count:
+                raise RuntimeError(
+                    "bind_per_worker requires exactly one bind address "
+                    "per worker"
+                )
+            if fds is None:
+                listener_sets = [
+                    self._track_reuse_port_listener_set(
+                        sock.create_sockets(
+                            self.cfg, self.log, addresses=[address]
+                        )
+                    )
+                    for address in addresses
+                ]
+            else:
+                listeners = sock.create_sockets(self.cfg, self.log, fds)
+                if len(listeners) != len(addresses):
+                    raise RuntimeError(
+                        "bind_per_worker requires exactly one inherited "
+                        "listener per bind address"
+                    )
+                listener_sets = [
+                    self._track_reuse_port_listener_set([listener])
+                    for listener in listeners
+                ]
+            self._reuse_port_listener_pool.extend(listener_sets)
+            return
+
         if fds is None:
             listener_sets = [
                 self._create_reuse_port_listener_set()
@@ -178,6 +215,10 @@ class Arbiter:
     def _get_reuse_port_listener_set(self):
         if self._reuse_port_listener_pool:
             return self._reuse_port_listener_pool.pop(0)
+        if self.cfg.bind_per_worker:
+            raise RuntimeError(
+                "no unassigned bind address is available for a new worker"
+            )
         return self._create_reuse_port_listener_set()
 
     def _listener_set_in_use(self, listeners):
@@ -214,7 +255,14 @@ class Arbiter:
             and id(listeners) in self._reuse_port_listener_sets
             and not self._listener_set_in_use(listeners)
         ):
-            self._close_reuse_port_listener_set(listeners)
+            if self.cfg.bind_per_worker:
+                if not any(
+                    item is listeners
+                    for item in self._reuse_port_listener_pool
+                ):
+                    self._reuse_port_listener_pool.append(listeners)
+            else:
+                self._close_reuse_port_listener_set(listeners)
 
     def _get_num_workers(self):
         return self._num_workers
@@ -295,7 +343,7 @@ class Arbiter:
                 for fd in os.environ.pop('GUNICORN_FD').split(','):
                     fds.append(int(fd))
 
-            if self._using_reuse_port():
+            if self._using_worker_listeners():
                 self._prepare_reuse_port_listeners(self.num_workers, fds)
             else:
                 self.LISTENERS = sock.create_sockets(self.cfg, self.log, fds)
@@ -428,6 +476,11 @@ class Arbiter:
         SIGTTIN handling.
         Increases the number of workers by one.
         """
+        if self.cfg.bind_per_worker:
+            self.log.warning(
+                "TTIN ignored: bind_per_worker uses a fixed worker count"
+            )
+            return
         self.num_workers += 1
         self.manage_workers()
 
@@ -436,6 +489,11 @@ class Arbiter:
         SIGTTOU handling.
         Decreases the number of workers by one.
         """
+        if self.cfg.bind_per_worker:
+            self.log.warning(
+                "TTOU ignored: bind_per_worker uses a fixed worker count"
+            )
+            return
         if self.num_workers <= 1:
             return
         self.num_workers -= 1
@@ -629,7 +687,11 @@ class Arbiter:
         self._stats['reloads'] += 1
 
         old_address = self.cfg.address
-        old_reuse_port = self._using_reuse_port()
+        old_listener_mode = (
+            self.cfg.bind_per_worker,
+            self._using_reuse_port(),
+        )
+        old_reuse_port = any(old_listener_mode)
         old_listener_sets = []
         if old_reuse_port:
             old_workers = sorted(
@@ -653,7 +715,11 @@ class Arbiter:
         # reload conf
         self.app.reload()
         self.setup(self.app)
-        new_reuse_port = self._using_reuse_port()
+        new_listener_mode = (
+            self.cfg.bind_per_worker,
+            self._using_reuse_port(),
+        )
+        new_reuse_port = any(new_listener_mode)
 
         # reopen log files
         self.log.reopen_files()
@@ -661,7 +727,7 @@ class Arbiter:
         # do we need to change listeners?
         listeners_changed = (
             old_address != self.cfg.address
-            or old_reuse_port != new_reuse_port
+            or old_listener_mode != new_listener_mode
         )
         if listeners_changed:
             # close all listeners
@@ -843,7 +909,7 @@ class Arbiter:
     def spawn_worker(self, sockets=None):
         self.worker_age += 1
         if sockets is None:
-            if self._using_reuse_port():
+            if self._using_worker_listeners():
                 sockets = self._get_reuse_port_listener_set()
             else:
                 sockets = self.LISTENERS
@@ -857,7 +923,7 @@ class Arbiter:
         if pid != 0:
             worker.pid = pid
             self.WORKERS[pid] = worker
-            if self._using_reuse_port():
+            if self._using_worker_listeners():
                 self._refresh_reuse_port_listeners()
             self._stats['workers_spawned'] += 1
             return pid

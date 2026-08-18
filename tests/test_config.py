@@ -255,6 +255,9 @@ def test_cmd_line():
     with AltArgs(["prog_name", "--preload"]):
         app = NoConfigApp()
         assert app.cfg.preload_app
+    with AltArgs(["prog_name", "--bind-per-worker"]):
+        app = NoConfigApp()
+        assert app.cfg.bind_per_worker
 
 
 def test_cmd_line_invalid_setting(capsys):

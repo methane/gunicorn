@@ -532,6 +532,91 @@ class TestWorkerLifecycle:
         mock_create_sockets.assert_called_once_with(arbiter.cfg, arbiter.log)
         assert arbiter.worker_class.call_args.args[2] is listeners
 
+    @mock.patch("gunicorn.arbiter.sock.create_sockets")
+    def test_prepare_bind_per_worker_listeners(self, mock_create_sockets):
+        arbiter = gunicorn.arbiter.Arbiter(DummyApplication())
+        arbiter.cfg.set("bind_per_worker", True)
+        arbiter.cfg.set("workers", 2)
+        arbiter.cfg.set("bind", ["127.0.0.1:8001", "127.0.0.1:8002"])
+        first_listener = mock.Mock()
+        second_listener = mock.Mock()
+        mock_create_sockets.side_effect = [
+            [first_listener],
+            [second_listener],
+        ]
+
+        arbiter._prepare_reuse_port_listeners(2)
+
+        assert mock_create_sockets.call_args_list == [
+            mock.call(
+                arbiter.cfg, arbiter.log,
+                addresses=[("127.0.0.1", 8001)],
+            ),
+            mock.call(
+                arbiter.cfg, arbiter.log,
+                addresses=[("127.0.0.1", 8002)],
+            ),
+        ]
+        assert arbiter._get_reuse_port_listener_set() == [first_listener]
+        assert arbiter._get_reuse_port_listener_set() == [second_listener]
+
+    def test_bind_per_worker_requires_one_address_per_worker(self):
+        arbiter = gunicorn.arbiter.Arbiter(DummyApplication())
+        arbiter.cfg.set("bind_per_worker", True)
+        arbiter.cfg.set("bind", ["127.0.0.1:8001"])
+
+        with pytest.raises(RuntimeError, match="one bind address per worker"):
+            arbiter._prepare_reuse_port_listeners(2)
+
+    def test_bind_per_worker_does_not_share_ports_with_extra_worker(self):
+        arbiter = gunicorn.arbiter.Arbiter(DummyApplication())
+        arbiter.cfg.set("bind_per_worker", True)
+
+        with pytest.raises(RuntimeError, match="no unassigned bind address"):
+            arbiter._get_reuse_port_listener_set()
+
+    @mock.patch.object(gunicorn.arbiter.Arbiter, "manage_workers")
+    def test_ttin_is_ignored_with_bind_per_worker(self, mock_manage):
+        arbiter = gunicorn.arbiter.Arbiter(DummyApplication())
+        arbiter.cfg.set("bind_per_worker", True)
+        arbiter.num_workers = 1
+        arbiter.log.warning = mock.Mock()
+
+        arbiter.handle_ttin()
+
+        assert arbiter.num_workers == 1
+        mock_manage.assert_not_called()
+        arbiter.log.warning.assert_called_once_with(
+            "TTIN ignored: bind_per_worker uses a fixed worker count"
+        )
+
+    @mock.patch.object(gunicorn.arbiter.Arbiter, "manage_workers")
+    def test_ttou_is_ignored_with_bind_per_worker(self, mock_manage):
+        arbiter = gunicorn.arbiter.Arbiter(DummyApplication())
+        arbiter.cfg.set("bind_per_worker", True)
+        arbiter.num_workers = 2
+        arbiter.log.warning = mock.Mock()
+
+        arbiter.handle_ttou()
+
+        assert arbiter.num_workers == 2
+        mock_manage.assert_not_called()
+        arbiter.log.warning.assert_called_once_with(
+            "TTOU ignored: bind_per_worker uses a fixed worker count"
+        )
+
+    def test_worker_exit_releases_bind_per_worker_address(self):
+        arbiter = gunicorn.arbiter.Arbiter(DummyApplication())
+        arbiter.cfg.set("bind_per_worker", True)
+        listeners = [mock.Mock()]
+        arbiter._track_reuse_port_listener_set(listeners)
+        worker = mock.Mock(sockets=listeners)
+        arbiter.WORKERS = {}
+
+        arbiter._close_reuse_port_listener_set_if_unused(worker)
+
+        assert arbiter._get_reuse_port_listener_set() is listeners
+
     @pytest.mark.skipif(
         not hasattr(socket, "SO_REUSEPORT"),
         reason="SO_REUSEPORT is not available",
