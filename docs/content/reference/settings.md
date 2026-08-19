@@ -1234,6 +1234,22 @@ Set the ``SO_REUSEPORT`` flag on the listening socket.
 
 !!! info "Added in 19.8"
 
+### `worker_per_bind`
+
+**Command line:** `--worker-per-bind`
+
+**Default:** `False`
+
+Assign each worker to a single listening address.
+
+The number of workers must equal the number of bind addresses. Each worker is
+assigned to an address that does not have a worker whenever possible, including
+when a crashed worker is replaced.
+
+The ``TTIN`` and ``TTOU`` signals are ignored, and control commands that resize
+the worker pool are rejected, while this option is enabled because they would
+break the one-to-one assignment.
+
 ### `chdir`
 
 **Command line:** `--chdir`

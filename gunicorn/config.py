@@ -1138,6 +1138,27 @@ class ReusePort(Setting):
         """
 
 
+class WorkerPerBind(Setting):
+    name = "worker_per_bind"
+    section = "Server Mechanics"
+    cli = ["--worker-per-bind"]
+    validator = validate_bool
+    action = "store_true"
+    default = False
+
+    desc = """\
+        Assign each worker to a single listening address.
+
+        The number of workers must equal the number of bind addresses. Each
+        worker is assigned to an address that does not have a worker whenever
+        possible, including when a crashed worker is replaced.
+
+        The ``TTIN`` and ``TTOU`` signals are ignored, and control commands
+        that resize the worker pool are rejected, while this option is enabled
+        because they would break the one-to-one assignment.
+        """
+
+
 class Chdir(Setting):
     name = "chdir"
     section = "Server Mechanics"

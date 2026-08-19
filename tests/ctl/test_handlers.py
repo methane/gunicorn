@@ -8,6 +8,8 @@ import signal
 import time
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from gunicorn.ctl.handlers import CommandHandlers
 
 
@@ -53,6 +55,7 @@ class MockConfig:
         self.max_requests = 0
         self.max_requests_jitter = 0
         self.worker_connections = 1000
+        self.worker_per_bind = False
         self.preload_app = False
         self.daemon = False
         self.pidfile = None
@@ -223,6 +226,13 @@ class TestWorkerAdd:
         assert result["added"] == 3
         assert result["total"] == 7
 
+    def test_worker_add_rejected_for_worker_per_bind(self):
+        arbiter = MockArbiter()
+        arbiter.cfg.worker_per_bind = True
+
+        with pytest.raises(ValueError, match="worker count cannot be changed"):
+            CommandHandlers(arbiter).worker_add()
+
 
 class TestWorkerRemove:
     """Tests for worker remove command."""
@@ -253,6 +263,13 @@ class TestWorkerRemove:
         assert result["removed"] == 1
         assert result["total"] == 1
         assert arbiter.num_workers == 1
+
+    def test_worker_remove_rejected_for_worker_per_bind(self):
+        arbiter = MockArbiter()
+        arbiter.cfg.worker_per_bind = True
+
+        with pytest.raises(ValueError, match="worker count cannot be changed"):
+            CommandHandlers(arbiter).worker_remove()
 
 
 class TestWorkerKill:
