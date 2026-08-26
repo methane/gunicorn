@@ -234,6 +234,9 @@ class CommandHandlers:
         Returns:
             Dictionary with added count and new total
         """
+        if self.arbiter.cfg.worker_per_bind:
+            raise ValueError("worker count cannot be changed while "
+                             "--worker-per-bind is enabled")
         count = max(1, int(count))
         old_count = self.arbiter.num_workers
         self.arbiter.num_workers += count
@@ -257,6 +260,9 @@ class CommandHandlers:
         Returns:
             Dictionary with removed count and new total
         """
+        if self.arbiter.cfg.worker_per_bind:
+            raise ValueError("worker count cannot be changed while "
+                             "--worker-per-bind is enabled")
         count = max(1, int(count))
         old_count = self.arbiter.num_workers
 

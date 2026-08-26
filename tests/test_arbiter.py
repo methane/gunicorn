@@ -12,7 +12,7 @@ import pytest
 import gunicorn.app.base
 import gunicorn.arbiter
 import gunicorn.errors
-from gunicorn.config import ReusePort
+from gunicorn.config import ReusePort, WorkerPerBind
 
 
 class DummyApplication(gunicorn.app.base.BaseApplication):
@@ -84,6 +84,58 @@ def test_arbiter_stop_does_not_unlink_when_using_reuse_port(close_sockets):
     arbiter.cfg.settings['reuse_port'].set(True)
     arbiter.stop()
     close_sockets.assert_called_with([], False)
+
+
+@mock.patch('os.fork')
+def test_spawn_worker_assigns_one_listener_per_worker(fork):
+    fork.side_effect = [101, 102, 103]
+    arbiter = gunicorn.arbiter.Arbiter(DummyApplication())
+    arbiter.cfg.settings['worker_per_bind'] = WorkerPerBind()
+    arbiter.cfg.settings['worker_per_bind'].set(True)
+    listeners = [mock.Mock(), mock.Mock()]
+    arbiter.LISTENERS = listeners
+    arbiter.pid = 1
+    arbiter.worker_class = mock.Mock()
+
+    arbiter.spawn_worker()
+    arbiter.spawn_worker()
+    # Replacing a failed worker must fill the address it left uncovered,
+    # rather than relying on worker age to happen to select that address.
+    arbiter.WORKERS.pop(101)
+    arbiter.spawn_worker()
+
+    sockets = [call.args[2] for call in arbiter.worker_class.call_args_list]
+    assert sockets == [[listeners[0]], [listeners[1]], [listeners[0]]]
+    arbiter.WORKERS.clear()
+    arbiter.LISTENERS = []
+
+
+def test_worker_per_bind_requires_matching_worker_and_bind_counts():
+    app = DummyApplication()
+    app.cfg.set('bind', ['127.0.0.1:8000', '127.0.0.1:8001'])
+    app.cfg.set('worker_per_bind', True)
+
+    with pytest.raises(gunicorn.errors.ConfigError,
+                       match="exactly one worker for each bind address"):
+        gunicorn.arbiter.Arbiter(app)
+
+
+@pytest.mark.parametrize('handler, signal_name', [
+    ('handle_ttin', 'TTIN'),
+    ('handle_ttou', 'TTOU'),
+])
+def test_worker_per_bind_ignores_worker_count_signals(handler, signal_name):
+    arbiter = gunicorn.arbiter.Arbiter(DummyApplication())
+    arbiter.cfg.settings['worker_per_bind'].set(True)
+    arbiter.manage_workers = mock.Mock()
+    arbiter.log.warning = mock.Mock()
+    initial_workers = arbiter.num_workers
+
+    getattr(arbiter, handler)()
+
+    assert arbiter.num_workers == initial_workers
+    arbiter.manage_workers.assert_not_called()
+    assert signal_name in arbiter.log.warning.call_args.args[0]
 
 
 @mock.patch('os.getpid')

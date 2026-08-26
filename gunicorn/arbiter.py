@@ -11,7 +11,7 @@ import time
 import traceback
 import socket
 
-from gunicorn.errors import HaltServer, AppImportError
+from gunicorn.errors import HaltServer, AppImportError, ConfigError
 from gunicorn.pidfile import Pidfile
 from gunicorn import sock, systemd, util
 
@@ -145,6 +145,10 @@ class Arbiter:
         self.worker_class = self.cfg.worker_class
         self.address = self.cfg.address
         self.num_workers = self.cfg.workers
+        if (self.cfg.worker_per_bind
+                and len(self.address) != self.num_workers):
+            raise ConfigError("--worker-per-bind requires exactly one worker "
+                              "for each bind address")
         self.timeout = self.cfg.timeout
         self.proc_name = self.cfg.proc_name
 
@@ -335,6 +339,10 @@ class Arbiter:
         SIGTTIN handling.
         Increases the number of workers by one.
         """
+        if self.cfg.worker_per_bind:
+            self.log.warning("TTIN ignored: --worker-per-bind fixes the worker "
+                             "count to the number of bind addresses")
+            return
         self.num_workers += 1
         self.manage_workers()
 
@@ -343,6 +351,10 @@ class Arbiter:
         SIGTTOU handling.
         Decreases the number of workers by one.
         """
+        if self.cfg.worker_per_bind:
+            self.log.warning("TTOU ignored: --worker-per-bind fixes the worker "
+                             "count to the number of bind addresses")
+            return
         if self.num_workers <= 1:
             return
         self.num_workers -= 1
@@ -726,9 +738,23 @@ class Arbiter:
 
     def spawn_worker(self):
         self.worker_age += 1
-        worker = self.worker_class(self.worker_age, self.pid, self.LISTENERS,
+        worker_sockets = self.LISTENERS
+        bind_index = None
+        if self.cfg.worker_per_bind:
+            bind_count = len(worker_sockets) or len(self.cfg.address)
+            bind_counts = [0] * bind_count
+            for current_worker in self.WORKERS.values():
+                current_index = getattr(current_worker, "bind_index", None)
+                if current_index is not None and current_index < bind_count:
+                    bind_counts[current_index] += 1
+            bind_index = min(range(bind_count), key=bind_counts.__getitem__)
+            if worker_sockets:
+                worker_sockets = [worker_sockets[bind_index]]
+
+        worker = self.worker_class(self.worker_age, self.pid, worker_sockets,
                                    self.app, self.timeout / 2.0,
                                    self.cfg, self.log)
+        worker.bind_index = bind_index
         self.cfg.pre_fork(self, worker)
 
         pid = os.fork()
@@ -747,8 +773,18 @@ class Arbiter:
         try:
             util._setproctitle("worker [%s]" % self.proc_name)
             self.log.info("Booting worker with pid: %s", worker.pid)
+            if self.cfg.worker_per_bind and not self.cfg.reuse_port:
+                for listener in self.LISTENERS:
+                    if listener not in worker.sockets:
+                        listener.close()
             if self.cfg.reuse_port:
                 worker.sockets = sock.create_sockets(self.cfg, self.log)
+                if self.cfg.worker_per_bind and worker.sockets:
+                    selected = worker.sockets[worker.bind_index]
+                    for listener in worker.sockets:
+                        if listener is not selected:
+                            listener.close()
+                    worker.sockets = [selected]
             self.cfg.post_fork(self, worker)
             worker.init_process()
             sys.exit(0)
